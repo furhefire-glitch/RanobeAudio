@@ -32,7 +32,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 class ModelPreview(context: Context, private val manager: SileroModelManager, private val dictionary: StressDictionary) : Closeable {
@@ -73,17 +72,10 @@ class ModelPreview(context: Context, private val manager: SileroModelManager, pr
                     val snapshot = dictionary.snapshot()
                     val preparedText = snapshot.applyReplacements(text)
                     require(preparedText.isNotBlank() && preparedText.length <= 500) { "После замен нужно не более 500 символов" }
-                    val samples = AudioWorkCoordinator.mutex.withLock {
+                    val samples = SileroEngineCache.use(context, manager.modelDir(modelId), sampleRate) { engine ->
                         currentCoroutineContext().ensureActive()
                         check(manager.isInstalled(modelId)) { "Пак недоступен. Скачайте его заново" }
-                        val engine = SileroTtsEngine(context)
-                        try {
-                            engine.load(manager.modelDir(modelId), sampleRate)
-                            currentCoroutineContext().ensureActive()
-                            engine.synthesizeChunk(preparedText, speaker, snapshot.userDict)
-                        } finally {
-                            withContext(NonCancellable + Dispatchers.IO) { engine.release() }
-                        }
+                        engine.synthesizeChunk(preparedText, speaker, snapshot.userDict)
                     }
                     currentCoroutineContext().ensureActive()
                     check(samples.isNotEmpty()) { "В тексте нет произносимых символов" }

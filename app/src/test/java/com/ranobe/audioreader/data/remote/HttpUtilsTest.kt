@@ -43,6 +43,8 @@ class HttpUtilsTest {
                     client.fetchString("https://example.test/private-path?key=private-key")
                     fail("Expected IOException")
                 } catch (error: IOException) {
+                    assertTrue(error is HttpStatusException)
+                    assertEquals(code, (error as HttpStatusException).statusCode)
                     assertEquals("HTTP $code", error.message)
                     assertFalse(error.toString().contains("private"))
                 }
@@ -105,6 +107,24 @@ class HttpUtilsTest {
         }
     }
 
+    @Test(timeout = 15_000) fun oversizedResponseIsRejectedAndClosed() = runBlocking {
+        val body = trackedBody("x".repeat(12 * 1024 * 1024 + 1))
+        val client = responseClient(body)
+        try {
+            try {
+                client.fetchString("https://example.test/large")
+                fail("Expected IOException")
+            } catch (error: IOException) {
+                assertEquals("Ответ сервера слишком большой", error.message)
+                assertFalse(error is NetworkIOException)
+                assertFalse(error.stackTraceToString().contains("example.test"))
+            }
+            assertTrue(body.closed.await(5, TimeUnit.SECONDS))
+        } finally {
+            client.dispatcher.executorService.shutdownNow()
+        }
+    }
+
     @Test fun networkErrorsDoNotExposeRequestDetails() = runBlocking {
         val client = OkHttpClient.Builder().addInterceptor {
             throw IOException("https://example.test/?token=private-token")
@@ -114,10 +134,29 @@ class HttpUtilsTest {
                 client.fetchString("https://example.test/")
                 fail("Expected IOException")
             } catch (error: IOException) {
+                assertTrue(error is NetworkIOException)
                 assertEquals("Ошибка сети при загрузке", error.message)
                 assertFalse(error.stackTraceToString().contains("private-token"))
                 assertFalse(error.stackTraceToString().contains("example.test"))
             }
+        } finally {
+            client.dispatcher.executorService.shutdownNow()
+        }
+    }
+
+    @Test fun responseReadFailuresAreRetryableAndDoNotExposeDetails() = runBlocking {
+        val body = trackedBody("Текст") { throw IOException("private-token") }
+        val client = responseClient(body)
+        try {
+            try {
+                client.fetchString("https://example.test/private-path")
+                fail("Expected IOException")
+            } catch (error: IOException) {
+                assertTrue(error is NetworkIOException)
+                assertFalse(error.stackTraceToString().contains("private-token"))
+                assertFalse(error.stackTraceToString().contains("example.test"))
+            }
+            assertTrue(body.closed.await(5, TimeUnit.SECONDS))
         } finally {
             client.dispatcher.executorService.shutdownNow()
         }

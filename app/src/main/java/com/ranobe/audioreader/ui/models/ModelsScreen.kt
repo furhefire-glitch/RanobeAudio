@@ -380,7 +380,7 @@ private suspend fun importDocument(
                 }
             } ?: throw IOException("Не удалось открыть документ")
             currentCoroutineContext().ensureActive()
-            file.inputStream().use { manager.importZip(it, progress) }
+            manager.importZip(file, progress)
         }
     } finally {
         withContext(NonCancellable + Dispatchers.IO) { temporary?.delete() }

@@ -14,8 +14,8 @@ android {
         applicationId = "com.ranobe.audioreader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.3.0"
+        versionCode = 4
+        versionName = "0.4.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
@@ -45,6 +45,7 @@ android {
 
     androidResources {
         noCompress += listOf("ptl", "pte", "json", "bin")
+        ignoreAssetsPattern = "!.svn:!.git:!.ds_store:.*:<dir>_*:!CVS:!thumbs.db:!picasa.ini:!*~:!silero_ru.json:!eyo_safe.txt"
     }
 
     packaging {
@@ -61,6 +62,13 @@ android {
 ksp {
     arg("room.schemaLocation", "$projectDir/schemas")
 }
+
+val stressBin = tasks.register<StressBinTask>("stressBin") {
+    json.set(file("src/main/assets/silero/silero_ru.json"))
+    eyo.set(file("src/main/assets/eyo_safe.txt"))
+    outDir.set(layout.buildDirectory.dir("generated/stressBin"))
+}
+androidComponents { onVariants { it.sources.assets?.addGeneratedSourceDirectory(stressBin, StressBinTask::outDir) } }
 
 dependencies {
     implementation(libs.androidx.core.ktx)

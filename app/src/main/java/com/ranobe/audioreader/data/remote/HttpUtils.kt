@@ -7,9 +7,17 @@ import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody
+import okio.Buffer
 import java.io.IOException
 import java.net.URLEncoder
 import kotlin.coroutines.resumeWithException
+
+class HttpStatusException(val statusCode: Int) : IOException("HTTP $statusCode")
+class NetworkIOException(message: String = "Ошибка сети при загрузке") : IOException(message)
+
+private const val MAX_HTTP_RESPONSE_BYTES = 12L * 1024 * 1024
+private class ResponseTooLargeException : IOException("Ответ сервера слишком большой")
 
 val SourceJson = Json {
     ignoreUnknownKeys = true
@@ -36,23 +44,46 @@ suspend fun OkHttpClient.fetchString(url: String, headers: Map<String, String> =
         continuation.invokeOnCancellation { call.cancel() }
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                continuation.resumeWithException(IOException("Ошибка сети при загрузке"))
+                if (continuation.isActive) continuation.resumeWithException(NetworkIOException())
             }
 
             override fun onResponse(call: Call, response: Response) {
+                if (!continuation.isActive) {
+                    response.close()
+                    return
+                }
                 val result: Result<String> = try {
                     response.use {
-                        if (!continuation.isActive) return
                         when {
-                            !it.isSuccessful -> Result.failure(IOException("HTTP ${it.code}"))
+                            !it.isSuccessful -> Result.failure(HttpStatusException(it.code))
                             it.body == null -> Result.failure(IOException("Пустой ответ сервера"))
-                            else -> Result.success(it.body!!.string())
+                            else -> Result.success(it.body!!.readBoundedString())
                         }
                     }
+                } catch (error: HttpStatusException) {
+                    Result.failure(error)
+                } catch (error: ResponseTooLargeException) {
+                    Result.failure(error)
                 } catch (_: IOException) {
-                    Result.failure(IOException("Не удалось прочитать ответ сервера"))
+                    Result.failure(NetworkIOException())
                 }
                 continuation.resumeWith(result)
             }
         })
     }
+
+private fun ResponseBody.readBoundedString(): String {
+    if (contentLength() > MAX_HTTP_RESPONSE_BYTES) throw ResponseTooLargeException()
+    val source = source()
+    val buffer = Buffer()
+    var total = 0L
+    while (true) {
+        val count = source.read(buffer, minOf(8192L, MAX_HTTP_RESPONSE_BYTES + 1 - total))
+        if (count == -1L) break
+        if (count == 0L) continue
+        total += count
+        if (total > MAX_HTTP_RESPONSE_BYTES) throw ResponseTooLargeException()
+    }
+    val charset = contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
+    return buffer.readString(charset).removePrefix("\uFEFF")
+}

@@ -7,7 +7,19 @@ import java.util.regex.Matcher
 import java.util.regex.Pattern
 
 class StressDictionary(private val dao: DictionaryDao) {
-    suspend fun snapshot() = DictionarySnapshot(dao.getEnabled())
+    private var cachedRules: List<ReplacementRuleEntity>? = null
+    private var cachedSnapshot: DictionarySnapshot? = null
+
+    suspend fun snapshot(): DictionarySnapshot {
+        val rules = dao.getEnabled()
+        return synchronized(this) {
+            if (cachedRules != rules) {
+                cachedRules = rules
+                cachedSnapshot = DictionarySnapshot(rules)
+            }
+            checkNotNull(cachedSnapshot)
+        }
+    }
 
     suspend fun saveStress(word: String, accented: String) {
         val key = word.lowercase(Locale.ROOT)
@@ -29,32 +41,38 @@ class StressDictionary(private val dao: DictionaryDao) {
     }
 }
 
-class DictionarySnapshot(private val rules: List<ReplacementRuleEntity>) {
+class DictionarySnapshot(rules: List<ReplacementRuleEntity>) {
     val userDict: Map<String, String> = rules.filter {
         !it.isRegex && StressDictionary.isStress(it.pattern, it.replacement)
     }.associate { it.pattern.lowercase(Locale.ROOT) to it.replacement.lowercase(Locale.ROOT) }
 
+    private data class CompiledRule(val pattern: Pattern, val replacement: String)
+    private val replacements: List<CompiledRule> = rules.mapNotNull { rule ->
+        require(rule.pattern.isNotEmpty()) { "Пустой шаблон в словаре" }
+        if (rule.isRegex || !StressDictionary.isStress(rule.pattern, rule.replacement)) {
+            CompiledRule(
+                if (rule.isRegex) Pattern.compile(rule.pattern) else Pattern.compile(Pattern.quote(rule.pattern)),
+                if (rule.isRegex) rule.replacement else Matcher.quoteReplacement(rule.replacement),
+            )
+        } else null
+    }
+
     fun applyReplacements(text: String): String {
         var result = text
-        rules.forEach { rule ->
-            require(rule.pattern.isNotEmpty()) { "Пустой шаблон в словаре" }
-            if (rule.isRegex || !StressDictionary.isStress(rule.pattern, rule.replacement)) {
-                val pattern = if (rule.isRegex) rule.pattern else Pattern.quote(rule.pattern)
-                val replacement = if (rule.isRegex) rule.replacement else Matcher.quoteReplacement(rule.replacement)
-                val output = StringBuffer()
-                try {
-                    val matcher = Pattern.compile(pattern).matcher(BoundedRuleText(result))
-                    while (matcher.find()) {
-                        matcher.appendReplacement(output, replacement)
-                        require(output.length <= 2_000_000) { "Словарь увеличил текст главы сверх 2 млн символов" }
-                    }
-                    matcher.appendTail(output)
-                } catch (error: StackOverflowError) {
-                    throw IllegalArgumentException("Слишком сложное выражение в словаре", error)
+        replacements.forEach { rule ->
+            val output = StringBuffer()
+            try {
+                val matcher = rule.pattern.matcher(BoundedRuleText(result))
+                while (matcher.find()) {
+                    matcher.appendReplacement(output, rule.replacement)
+                    require(output.length <= 2_000_000) { "Словарь увеличил текст главы сверх 2 млн символов" }
                 }
-                require(output.length <= 2_000_000) { "Словарь увеличил текст главы сверх 2 млн символов" }
-                result = output.toString()
+                matcher.appendTail(output)
+            } catch (error: StackOverflowError) {
+                throw IllegalArgumentException("Слишком сложное выражение в словаре", error)
             }
+            require(output.length <= 2_000_000) { "Словарь увеличил текст главы сверх 2 млн символов" }
+            result = output.toString()
         }
         return result
     }

@@ -101,13 +101,15 @@ class LibraryRepository(context: Context, private val container: AppContainer) {
             check(settings.speaker in model.speakers) { "Выберите голос установленной модели" }
             selected(chapterIds).forEach { chapter ->
                 if (jobs.getWorkInfosForUniqueWork("render-${chapter.id}").awaitResult().any { !it.state.isFinished }) return@forEach
+                val previousStatus = chapter.audioStatus
                 withContext(NonCancellable) {
                     chapters.setAudioStatus(chapter.id, AudioStatus.QUEUED)
                     try {
                         AudioRenderWorker.enqueue(context, chapter.id, chapter.novelId, settings.modelId, settings.speaker,
-                            settings.sampleRate, settings.bitrate, settings.wifiOnly, settings.chargingOnly).result.awaitResult()
+                            settings.sampleRate, settings.bitrate, settings.wifiOnly, settings.chargingOnly,
+                            requiresDownload = chapter.html == null).result.awaitResult()
                     } catch (error: Exception) {
-                        chapters.setAudioStatus(chapter.id, chapter.audioStatus)
+                        chapters.restoreQueuedAudioStatus(chapter.id, previousStatus)
                         throw error
                     }
                 }

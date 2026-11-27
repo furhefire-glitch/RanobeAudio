@@ -79,6 +79,19 @@ class ModelPackArchiveTest {
         assertTrue(progressCalls > 0)
     }
 
+    @Test fun filePreparationMovesArchiveWithoutLeavingSourceCopy() {
+        val root = root()
+        val source = temporary.newFile("model.zip").apply { writeBytes(zip()) }
+        val size = source.length()
+        archive.prepare(source, root, "ru").use { prepared ->
+            assertFalse(source.exists())
+            assertEquals(size, File(prepared.directory.parentFile, "archive.zip").length())
+            assertEquals("ru", prepared.metadata.id)
+            prepared.commit(root)
+        }
+        assertEquals(listOf("ru"), root.list()!!.toList())
+    }
+
     @Test fun acceptsFormatThreeAndCisSymbolsWithExtraServiceSymbols() {
         val json = metadata("format" to JsonPrimitive(3), "id" to JsonPrimitive("cis_ru"),
             "symbols" to JsonPrimitive("|аб "))

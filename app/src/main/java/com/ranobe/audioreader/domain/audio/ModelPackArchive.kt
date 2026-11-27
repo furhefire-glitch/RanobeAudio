@@ -97,6 +97,32 @@ internal class ModelPackArchive(private val limits: Limits = Limits()) {
         }
     }
 
+    fun prepare(
+        file: File,
+        root: File,
+        expectedId: String? = null,
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+        checkCancelled: () -> Unit = {},
+    ): Prepared {
+        expectedId?.let(::validateId)
+        if (!file.isFile || file.length() > limits.zipBytes) throw IOException("ZIP превышает допустимый размер")
+        val staging = File(root, ".install-${UUID.randomUUID()}")
+        if (!staging.mkdir()) throw IOException("Не удалось создать временный каталог")
+        try {
+            val zip = File(staging, "archive.zip")
+            if (!file.renameTo(zip)) throw IOException("Не удалось переместить ZIP во временный каталог")
+            val payload = File(staging, "payload")
+            if (!payload.mkdir()) throw IOException("Не удалось создать временный каталог")
+            extract(zip, payload, onProgress, checkCancelled)
+            checkCancelled()
+            val metadata = validateDirectory(payload, expectedId)
+            return Prepared(staging, payload, metadata)
+        } catch (e: Throwable) {
+            staging.deleteRecursively()
+            throw e
+        }
+    }
+
     private fun extract(zip: File, destination: File, progress: (Long, Long) -> Unit, checkCancelled: () -> Unit) {
         ZipFile(zip).use { archive ->
             val seen = HashSet<String>()

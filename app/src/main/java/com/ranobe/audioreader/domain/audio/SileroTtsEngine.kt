@@ -31,11 +31,13 @@ import org.pytorch.executorch.EValue
 import org.pytorch.executorch.Module as EtModule
 import org.pytorch.executorch.Tensor as EtTensor
 import java.io.File
+import java.io.IOException
 import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import kotlin.math.exp
 
 class SileroTtsEngine(private val context: Context) : StressModels {
-    private lateinit var data: SileroData
+    private val data: SileroData by lazy { sharedData(context) }
     private lateinit var sym: Symbols
     private lateinit var layer: TextLayer
     private var speakers: Map<String, Int> = emptyMap()
@@ -48,6 +50,8 @@ class SileroTtsEngine(private val context: Context) : StressModels {
     private var backbone: EtModule? = null
     private var accentor: Module? = null
     private var homo: Module? = null
+    private var stressModel: Stress? = null
+    private var stressUserDict: Map<String, String>? = null
 
     private val rules = Rules()
     var sampleRate: Int = 48000
@@ -59,8 +63,10 @@ class SileroTtsEngine(private val context: Context) : StressModels {
     suspend fun load(modelDir: File, sampleRate: Int = 48000) = withContext(Dispatchers.IO) {
         require(sampleRate == 24000 || sampleRate == 48000) { "Поддерживаются частоты 24000 и 48000 Гц" }
         release()
+        stressModel = null
+        stressUserDict = null
         this@SileroTtsEngine.sampleRate = sampleRate
-        initData()
+        sharedData(context)
         val packJson = JSONObject(File(modelDir, "pack.json").readText())
         sym = Symbols.fromJson(packJson)
         val speakersJson = packJson.getJSONObject("speakers")
@@ -87,17 +93,12 @@ class SileroTtsEngine(private val context: Context) : StressModels {
         Log.i(TAG, "модель загружена: ${packJson.getString("id")}, голосов ${speakers.size}")
     }
 
-    private fun initData() {
-        if (::data.isInitialized) return
-        val json = context.assets.open("silero/silero_ru.json").bufferedReader().use { it.readText() }
-        val eyo = context.assets.open("eyo_safe.txt").bufferedReader().use { it.readLines().asSequence() }
-        data = SileroData(StressBin.File(ByteBuffer.wrap(StressBin.write(json, eyo))))
-        Normalizer.morph = runCatching { Morph.open(context) }.getOrNull()
-        YoDict.shared = YoDict(data.yo)
-        HardE.shared = runCatching { HardE.open(context) }.getOrNull()
-        Emoji.shared = runCatching { Emoji.open(context) }.getOrNull()
-        SymbolNames.cldr = runCatching { SymbolNames.open(context) }.getOrNull()
-        AssetTable.context = context
+    private fun stressFor(userDict: Map<String, String>): Stress {
+        stressModel?.takeIf { stressUserDict == userDict }?.let { return it }
+        return Stress(data, this@SileroTtsEngine, userDict, rules, layer = layer).also {
+            stressModel = it
+            stressUserDict = userDict
+        }
     }
 
     suspend fun synthesizeChunk(
@@ -116,7 +117,7 @@ class SileroTtsEngine(private val context: Context) : StressModels {
         val prepared = layer.prepare(marks.text, sym.allowed, rules)
         if (prepared.none { it != '+' && it in sym.alphabet }) return@withContext FloatArray(0)
 
-        val stress = Stress(data, this@SileroTtsEngine, userDict, rules, layer = layer)
+        val stress = stressFor(userDict)
         val (accented, endDot) = stress.modelEnd(stress.apply(prepared, marks.text))
         val stretched = stress.stretchShort(accented)
         val spoken = when (bases[speaker] ?: speaker) {
@@ -207,6 +208,34 @@ class SileroTtsEngine(private val context: Context) : StressModels {
 
     private companion object {
         const val TAG = "SileroTtsEngine"
+
+        @Volatile private var shared: SileroData? = null
+
+        fun sharedData(context: Context): SileroData = shared ?: synchronized(this) {
+            shared ?: run {
+                val appContext = context.applicationContext
+                val started = System.nanoTime()
+                val loaded = SileroData(StressBin.File(asset(appContext, "silero/stress.bin")))
+                Normalizer.morph = runCatching { Morph.open(appContext) }.getOrNull()
+                YoDict.shared = YoDict(loaded.yo)
+                HardE.shared = runCatching { HardE.open(appContext) }.getOrNull()
+                Emoji.shared = runCatching { Emoji.open(appContext) }.getOrNull()
+                SymbolNames.cldr = runCatching { SymbolNames.open(appContext) }.getOrNull()
+                AssetTable.context = appContext
+                Log.i(TAG, "stress.bin: ${(System.nanoTime() - started) / 1_000_000} мс")
+                loaded.also { shared = it }
+            }
+        }
+
+        private fun asset(context: Context, name: String): ByteBuffer = try {
+            context.assets.openFd(name).use { descriptor ->
+                descriptor.createInputStream().channel.use {
+                    it.map(FileChannel.MapMode.READ_ONLY, descriptor.startOffset, descriptor.length)
+                }
+            }
+        } catch (_: IOException) {
+            ByteBuffer.wrap(context.assets.open(name).use { it.readBytes() })
+        }
 
         fun softmaxRows(t: Tensor): Array<FloatArray> {
             val rows = t.shape()[0].toInt()

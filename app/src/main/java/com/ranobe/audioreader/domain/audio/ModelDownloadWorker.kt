@@ -7,6 +7,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.Data
@@ -17,7 +18,9 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.ranobe.audioreader.RanobeAudioApp
+import com.ranobe.audioreader.domain.WorkRetryPolicy
 import com.ranobe.audioreader.util.awaitResult
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -54,7 +57,8 @@ class ModelDownloadWorker(context: Context, params: WorkerParameters) : Coroutin
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        Result.failure(Data.Builder().putString(KEY_ERROR, e.message?.take(1000) ?: "Не удалось скачать пак").build())
+        if (WorkRetryPolicy.shouldRetry(e)) Result.retry()
+        else Result.failure(Data.Builder().putString(KEY_ERROR, e.message?.take(1000) ?: "Не удалось скачать пак").build())
     }
 
     override suspend fun getForegroundInfo(): ForegroundInfo =
@@ -103,6 +107,7 @@ class ModelDownloadWorker(context: Context, params: WorkerParameters) : Coroutin
                 .setConstraints(Constraints.Builder()
                     .setRequiredNetworkType(if (settings.wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
                     .build())
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                 .addTag(TAG)
                 .addTag(name)
                 .build()

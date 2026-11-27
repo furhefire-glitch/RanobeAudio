@@ -1,10 +1,12 @@
 package com.ranobe.audioreader.domain.audio
 
 import android.content.Context
+import com.ranobe.audioreader.data.local.storage.TemporaryFiles
+import com.ranobe.audioreader.data.remote.HttpStatusException
+import com.ranobe.audioreader.data.remote.NetworkIOException
 import com.ranobe.audioreader.tts.Symbols
 import java.io.File
 import java.io.IOException
-import java.io.InputStream
 import java.util.UUID
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.Dispatchers
@@ -86,6 +88,12 @@ class SileroModelManager(context: Context, private val client: OkHttpClient) {
         AudioWorkCoordinator.mutex.withLock { mutableModels.value = installed() }
     }
 
+    fun cleanupStaleTemporaryFiles(now: Long = System.currentTimeMillis()): Long =
+        TemporaryFiles.removeStale(modelsRoot, now - STALE_TEMP_MS) {
+            (it.isFile && it.name.startsWith(".network-") && it.extension == "zip") ||
+                (it.isDirectory && (it.name.startsWith(".install-") || it.name.startsWith(".removed-")))
+        }
+
     private fun readModel(directory: File): InstalledModel {
         val metadata = archive.validateDirectory(directory, directory.name)
         validateSymbols(metadata)
@@ -116,24 +124,22 @@ class SileroModelManager(context: Context, private val client: OkHttpClient) {
             try {
                 currentCoroutineContext().ensureActive()
                 onProgress(0, -1)
-                zip.inputStream().use { input -> install(input, id) }
+                install(zip, id, onProgress)
             } finally {
                 zip.delete()
             }
         }
 
-    suspend fun importZip(input: InputStream): File = importZip(input) { _, _ -> }
-
-    suspend fun importZip(input: InputStream, onProgress: (done: Long, total: Long) -> Unit): File =
-        withContext(Dispatchers.IO) { input.use { install(it, null, onProgress) } }
+    suspend fun importZip(file: File, onProgress: (done: Long, total: Long) -> Unit = { _, _ -> }): File =
+        withContext(Dispatchers.IO) { install(file, null, onProgress) }
 
     private suspend fun install(
-        input: InputStream,
+        file: File,
         expectedId: String?,
         onProgress: (Long, Long) -> Unit = { _, _ -> },
     ): File {
         val coroutine = currentCoroutineContext()
-        archive.prepare(input, modelsRoot, expectedId, onProgress) { coroutine.ensureActive() }.use { prepared ->
+        archive.prepare(file, modelsRoot, expectedId, onProgress) { coroutine.ensureActive() }.use { prepared ->
             validateSymbols(prepared.metadata)
             return AudioWorkCoordinator.mutex.withLock {
                 coroutine.ensureActive()
@@ -153,6 +159,7 @@ class SileroModelManager(context: Context, private val client: OkHttpClient) {
             AudioWorkCoordinator.mutex.withLock {
                 currentCoroutineContext().ensureActive()
                 withContext(NonCancellable) {
+                    SileroEngineCache.invalidateLocked(destination)
                     if (destination.exists()) {
                         val trash = File(modelsRoot, ".removed-${UUID.randomUUID()}")
                         if (!destination.renameTo(trash)) throw IOException("Не удалось удалить пак")
@@ -174,7 +181,7 @@ class SileroModelManager(context: Context, private val client: OkHttpClient) {
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
-                    if (continuation.isActive) continuation.resumeWithException(e)
+                    if (continuation.isActive) continuation.resumeWithException(NetworkIOException())
                 }
 
                 override fun onResponse(call: Call, response: Response) {
@@ -182,7 +189,7 @@ class SileroModelManager(context: Context, private val client: OkHttpClient) {
                     var handedOff = false
                     try {
                         response.use {
-                            if (!response.isSuccessful) throw IOException("Ошибка скачивания: HTTP ${response.code}")
+                            if (!response.isSuccessful) throw HttpStatusException(response.code)
                             val body = response.body ?: throw IOException("Пустой ответ сервера")
                             val total = body.contentLength()
                             val limit = ModelPackArchive.Limits().zipBytes
@@ -212,7 +219,12 @@ class SileroModelManager(context: Context, private val client: OkHttpClient) {
                             continuation.resume(file) { _, cancelledFile, _ -> cancelledFile.delete() }
                         }
                     } catch (e: Exception) {
-                        if (continuation.isActive) continuation.resumeWithException(e)
+                        val safeError = when (e) {
+                            is HttpStatusException -> e
+                            is IOException -> if (e.message in SAFE_DOWNLOAD_ERRORS) e else NetworkIOException()
+                            else -> e
+                        }
+                        if (continuation.isActive) continuation.resumeWithException(safeError)
                     } finally {
                         if (!handedOff) temporary?.delete()
                     }
@@ -222,5 +234,7 @@ class SileroModelManager(context: Context, private val client: OkHttpClient) {
 
     private companion object {
         const val PACKS_BASE = "https://github.com/kost-t-human/ruvoice-tts/releases/download/packs"
+        const val STALE_TEMP_MS = 24L * 60 * 60 * 1000
+        val SAFE_DOWNLOAD_ERRORS = setOf("ZIP превышает 1 ГиБ", "Пустой ответ сервера", "Скачивание прервано сервером")
     }
 }

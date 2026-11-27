@@ -40,6 +40,25 @@ class ChapterStorageTest {
         assertEquals(AudioStatus.READY, chapter.audioStatus)
     }
 
+    @Test fun conditionalTextSaveKeepsNewerDownload() = runBlocking {
+        val dao = database.chapterDao()
+        dao.clearText(chapterId)
+        assertEquals(1, dao.saveTextIfAbsent(chapterId, "<p>Первый результат</p>", 1000))
+        assertEquals(0, dao.saveTextIfAbsent(chapterId, "<p>Более поздний результат</p>", 2000))
+        assertEquals("<p>Первый результат</p>", dao.getById(chapterId)!!.html)
+        assertEquals(1000L, dao.getById(chapterId)!!.textDownloadedAt)
+    }
+
+    @Test fun queuedStatusRollbackCannotOverwriteActiveRenderer() = runBlocking {
+        val dao = database.chapterDao()
+        dao.setAudioStatus(chapterId, AudioStatus.QUEUED)
+        assertEquals(1, dao.restoreQueuedAudioStatus(chapterId, AudioStatus.READY))
+        assertEquals(AudioStatus.READY, dao.getById(chapterId)!!.audioStatus)
+        dao.setAudioStatus(chapterId, AudioStatus.RENDERING)
+        assertEquals(0, dao.restoreQueuedAudioStatus(chapterId, AudioStatus.NONE))
+        assertEquals(AudioStatus.RENDERING, dao.getById(chapterId)!!.audioStatus)
+    }
+
     @Test fun listenedTimeIsStableAndOldPlaybackCannotOverwriteNewAudio() = runBlocking {
         val dao = database.chapterDao()
         assertEquals(1, dao.savePlayback(chapterId, "/old.m4a", 9000, true, 1000))

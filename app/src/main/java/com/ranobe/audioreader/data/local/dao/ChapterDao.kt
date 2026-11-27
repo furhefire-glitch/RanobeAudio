@@ -42,6 +42,9 @@ interface ChapterDao {
     @Query("UPDATE chapters SET html = :html, textDownloadedAt = :time WHERE id = :id")
     suspend fun saveText(id: Long, html: String, time: Long)
 
+    @Query("UPDATE chapters SET html = :html, textDownloadedAt = :time WHERE id = :id AND html IS NULL")
+    suspend fun saveTextIfAbsent(id: Long, html: String, time: Long): Int
+
     @Query(
         "UPDATE chapters SET audioStatus = :status, audioPath = :path, audioBytes = :bytes, " +
             "durationMs = :durationMs, renderedAt = :time WHERE id = :id"
@@ -50,6 +53,9 @@ interface ChapterDao {
 
     @Query("UPDATE chapters SET audioStatus = :status WHERE id = :id")
     suspend fun setAudioStatus(id: Long, status: AudioStatus)
+
+    @Query("UPDATE chapters SET audioStatus = :status WHERE id = :id AND audioStatus = 'QUEUED'")
+    suspend fun restoreQueuedAudioStatus(id: Long, status: AudioStatus): Int
 
     @Query("UPDATE chapters SET positionMs = :positionMs, isRead = CASE WHEN :finished THEN 1 ELSE isRead END, listenedAt = CASE WHEN :finished THEN COALESCE(listenedAt, :now) ELSE listenedAt END WHERE id = :id AND audioPath = :expectedPath")
     suspend fun savePlayback(id: Long, expectedPath: String?, positionMs: Long, finished: Boolean, now: Long = System.currentTimeMillis()): Int

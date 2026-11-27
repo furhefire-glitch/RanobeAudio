@@ -5,12 +5,15 @@ import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
+import androidx.work.BackoffPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.ranobe.audioreader.RanobeAudioApp
 import com.ranobe.audioreader.data.remote.htmlToText
+import com.ranobe.audioreader.domain.WorkRetryPolicy
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -32,14 +35,15 @@ class ChapterDownloadWorker(context: Context, parameters: WorkerParameters) : Co
             check(htmlToText(html).isNotBlank()) { "Источник вернул пустую главу. Проверьте доступ и авторизацию." }
             commitMutex.withLock {
                 currentCoroutineContext().ensureActive()
-                container.chapterDao.saveText(chapterId, html, System.currentTimeMillis())
+                container.chapterDao.saveTextIfAbsent(chapterId, html, System.currentTimeMillis())
             }
             setProgress(workDataOf("done" to 1, "total" to 1))
             Result.success()
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
-            Result.failure(workDataOf("error" to (error.message ?: "Ошибка загрузки главы").take(1000)))
+            if (WorkRetryPolicy.shouldRetry(error)) Result.retry()
+            else Result.failure(workDataOf("error" to (error.message ?: "Ошибка загрузки главы").take(1000)))
         }
     }
 
@@ -55,6 +59,7 @@ class ChapterDownloadWorker(context: Context, parameters: WorkerParameters) : Co
                     .setConstraints(Constraints.Builder()
                         .setRequiredNetworkType(if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
                         .build())
+                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                     .build(),
             )
     }

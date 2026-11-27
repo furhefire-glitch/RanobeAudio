@@ -4,9 +4,11 @@ import android.app.Notification
 import android.content.Context
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import androidx.room.withTransaction
 import java.io.File
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -15,6 +17,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import androidx.core.app.NotificationCompat
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.Data
@@ -28,6 +31,8 @@ import com.ranobe.audioreader.RanobeAudioApp
 import com.ranobe.audioreader.data.local.entity.AudioStatus
 import com.ranobe.audioreader.data.local.entity.ChunkTimingEntity
 import com.ranobe.audioreader.data.remote.htmlToText
+import com.ranobe.audioreader.data.repository.ChapterDownloadWorker
+import com.ranobe.audioreader.domain.WorkRetryPolicy
 import com.ranobe.audioreader.domain.text.TextChunker
 import com.ranobe.audioreader.domain.text.TextCleaner
 
@@ -38,7 +43,7 @@ class AudioRenderWorker(
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         setForeground(foregroundInfo(0, 0))
-        AudioWorkCoordinator.mutex.withLock { renderChapter() }
+        renderChapter()
     }
 
     private suspend fun renderChapter(): Result {
@@ -58,36 +63,50 @@ class AudioRenderWorker(
         val folder = container.audioFileManager.chapterAudioFile(novelId, chapterId).parentFile!!
         val output = File(folder, "$chapterId-$id.m4a")
         val temporary = File(folder, "$chapterId-$id.partial")
-        val engine = SileroTtsEngine(applicationContext)
         var committed = false
         return try {
             chapterDao.setAudioStatus(chapterId, AudioStatus.RENDERING)
             val html = chapter.html ?: run {
                 val source = checkNotNull(container.sourceById(novel.sourceId)) { "Источник не найден" }
-                source.chapterContent(chapter.path).also { chapterDao.saveText(chapterId, it, System.currentTimeMillis()) }
+                val downloaded = source.chapterContent(chapter.path)
+                ChapterDownloadWorker.commitMutex.withLock {
+                    currentCoroutineContext().ensureActive()
+                    if (chapterDao.saveTextIfAbsent(chapterId, downloaded, System.currentTimeMillis()) == 0) {
+                        checkNotNull(chapterDao.getById(chapterId)?.html) { "Глава удалена" }
+                    } else downloaded
+                }
             }
             val dictionary = container.stressDictionary.snapshot()
             val cleaned = dictionary.applyReplacements(TextCleaner.clean(htmlToText(html)))
             val chunks = TextChunker.chunk(cleaned, 500)
             check(chunks.isNotEmpty()) { "В главе нет текста" }
-            engine.load(container.sileroModelManager.modelDir(modelId), sampleRate)
             val timings = ArrayList<ChunkTimingEntity>(chunks.size)
             val clock = SampleTimeline(sampleRate)
-            val duration = PcmToM4aEncoder(sampleRate, temporary, bitrate).use { encoder ->
-                chunks.forEachIndexed { index, chunk ->
-                    currentCoroutineContext().ensureActive()
-                    val samples = engine.synthesizeChunk(chunk.text, speaker, dictionary.userDict)
-                    val interval = clock.append(samples.size)
-                    timings.add(ChunkTimingEntity(
-                        chapterId = chapterId, chunkIndex = index,
-                        startCharIndex = chunk.startCharIndex, endCharIndex = chunk.endCharIndex,
-                        startMs = interval.first, endMs = interval.second,
-                    ))
-                    encoder.write(samples)
-                    setProgress(Data.Builder().putInt("done", index + 1).putInt("total", chunks.size).build())
-                    setForeground(foregroundInfo(index + 1, chunks.size))
+            var lastProgressAt = 0L
+            val duration = SileroEngineCache.use(
+                applicationContext, container.sileroModelManager.modelDir(modelId), sampleRate,
+            ) { engine ->
+                PcmToM4aEncoder(sampleRate, temporary, bitrate).use { encoder ->
+                    chunks.forEachIndexed { index, chunk ->
+                        currentCoroutineContext().ensureActive()
+                        val samples = engine.synthesizeChunk(chunk.text, speaker, dictionary.userDict)
+                        val interval = clock.append(samples.size)
+                        timings.add(ChunkTimingEntity(
+                            chapterId = chapterId, chunkIndex = index,
+                            startCharIndex = chunk.startCharIndex, endCharIndex = chunk.endCharIndex,
+                            startMs = interval.first, endMs = interval.second,
+                        ))
+                        encoder.write(samples)
+                        val done = index + 1
+                        val now = SystemClock.elapsedRealtime()
+                        if (done == chunks.size || now - lastProgressAt >= 1000) {
+                            setProgress(Data.Builder().putInt("done", done).putInt("total", chunks.size).build())
+                            setForeground(foregroundInfo(done, chunks.size))
+                            lastProgressAt = now
+                        }
+                    }
+                    encoder.finish()
                 }
-                encoder.finish()
             }
             currentCoroutineContext().ensureActive()
             withContext(NonCancellable) {
@@ -113,10 +132,14 @@ class AudioRenderWorker(
             throw e
         } catch (e: Exception) {
             Log.e("AudioRenderWorker", "Не удалось озвучить главу $chapterId", e)
-            if (!committed) chapterDao.setAudioStatus(chapterId, if (chapter.audioPath != null) AudioStatus.READY else AudioStatus.ERROR)
-            Result.failure(Data.Builder().putString("error", e.message?.take(1000) ?: "Ошибка озвучки").build())
+            if (!committed) {
+                val status = if (chapter.audioPath != null) AudioStatus.READY
+                else if (WorkRetryPolicy.shouldRetry(e)) AudioStatus.QUEUED else AudioStatus.ERROR
+                chapterDao.setAudioStatus(chapterId, status)
+            }
+            if (WorkRetryPolicy.shouldRetry(e)) Result.retry()
+            else Result.failure(Data.Builder().putString("error", e.message?.take(1000) ?: "Ошибка озвучки").build())
         } finally {
-            engine.release()
             temporary.delete()
             if (!committed) output.delete()
         }
@@ -145,6 +168,7 @@ class AudioRenderWorker(
         const val KEY_SPEAKER = "speaker"
         const val KEY_SAMPLE_RATE = "sampleRate"
         const val KEY_BITRATE = "bitrate"
+        const val KEY_REQUIRES_DOWNLOAD = "requiresDownload"
 
         fun enqueue(
             context: Context,
@@ -156,9 +180,15 @@ class AudioRenderWorker(
             bitrate: Int = 48000,
             wifiOnly: Boolean = false,
             chargingOnly: Boolean = false,
+            requiresDownload: Boolean = false,
         ): androidx.work.Operation {
+            val networkType = when {
+                wifiOnly && requiresDownload -> NetworkType.UNMETERED
+                requiresDownload -> NetworkType.CONNECTED
+                else -> NetworkType.NOT_REQUIRED
+            }
             val constraints = Constraints.Builder()
-                .setRequiredNetworkType(if (wifiOnly) NetworkType.UNMETERED else NetworkType.NOT_REQUIRED)
+                .setRequiredNetworkType(networkType)
                 .setRequiresCharging(chargingOnly)
                 .build()
             val data = Data.Builder()
@@ -168,9 +198,11 @@ class AudioRenderWorker(
                 .putString(KEY_SPEAKER, speaker)
                 .putInt(KEY_SAMPLE_RATE, sampleRate)
                 .putInt(KEY_BITRATE, bitrate)
+                .putBoolean(KEY_REQUIRES_DOWNLOAD, requiresDownload)
                 .build()
             val request = OneTimeWorkRequestBuilder<AudioRenderWorker>()
                 .setConstraints(constraints)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                 .setInputData(data)
                 .addTag("render").addTag("chapter-$chapterId").addTag("novel-$novelId")
                 .build()
